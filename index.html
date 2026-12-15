@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Offline Transcriber</title>
+<style>
+:root{color-scheme:light dark}
+body{font:17px -apple-system,system-ui,sans-serif;max-width:700px;margin:auto;padding:16px}
+select,button,.file{font:inherit;padding:14px;border-radius:12px;border:1px solid #8886;width:100%;box-sizing:border-box;margin:5px 0;text-align:center;display:block}
+button,.file{background:#2563eb;color:#fff;cursor:pointer}
+button:disabled{opacity:.4}
+.rec{background:#dc2626}
+textarea{width:100%;height:45vh;box-sizing:border-box;font:inherit;padding:12px;border-radius:12px}
+progress{width:100%}
+</style>
+</head>
+<body>
+<h2>Offline Transcriber</h2>
+<select id="model">
+  <option value="Xenova/whisper-tiny">Tiny: fastest, about 40 MB</option>
+  <option value="Xenova/whisper-base" selected>Base: balanced, about 80 MB</option>
+  <option value="Xenova/whisper-small">Small: more accurate, about 250 MB (may crash on iPad)</option>
+</select>
+<select id="lang">
+  <option value="english">English</option><option value="malay">Malay</option>
+  <option value="tamil">Tamil</option><option value="polish">Polish</option>
+  <option value="chinese">Chinese</option><option value="hindi">Hindi</option>
+  <option value="arabic">Arabic</option><option value="french">French</option>
+  <option value="german">German</option><option value="spanish">Spanish</option>
+</select>
+<button id="load">1. Download / load model</button>
+<label class="file">2a. Choose audio or video file<input id="file" type="file" accept="audio/*,video/*" hidden></label>
+<button id="mic" class="rec">2b. Start live recording</button>
+<button id="stop" disabled>Stop</button>
+<progress id="bar" value="0" max="1"></progress>
+<p id="status">Ready.</p>
+<textarea id="out" readonly></textarea>
+<button id="copy">Copy</button>
+<button id="save">Save as .txt</button>
+<button id="clear">Clear</button>
+
+<script>
+const $ = id => document.getElementById(id);
+const RATE = 16000;
+let worker;
+const pending = new Map();
+let nextId = 0, busy = false, cancel = false, live = null, queue = Promise.resolve(), waiting = 0;
+
+// The offline cache must be in control before the engine starts downloading
+const ready = (async () => {
+  if ('serviceWorker' in navigator) {
+    try {
+      await navigator.serviceWorker.register('engine.js');
+      if (!navigator.serviceWorker.controller)
+        await new Promise(r => navigator.serviceWorker.addEventListener('controllerchange', r, {once:true}));
+    } catch (e) { status('Offline mode unavailable here: ' + e.message); }
+  }
+  worker = new Worker('engine.js');
+  worker.onmessage = onMessage;
+  worker.onerror = e => status('Engine failed: ' + (e.message || 'could not start'));
+})();
+navigator.storage?.persist?.();
+
+const status = t => $('status').textContent = t;
+function onMessage({data}) {
+  if (data.type === 'progress') { status('Downloading ' + data.file); $('bar').value = data.value; return; }
+  const p = pending.get(data.id); pending.delete(data.id);
+  data.error ? p.reject(new Error(data.error)) : p.resolve(data.text);
+}
+
+async function ask(audio) {
+  await ready;
+  return new Promise((resolve, reject) => {
+    const id = ++nextId;
+    pending.set(id, {resolve, reject});
+    worker.postMessage({id, audio, model:$('model').value, lang:$('lang').value}, audio ? [audio.buffer] : []);
+  });
+}
+const clock = s => [s/3600, s/60%60, s%60].map(n => String(Math.floor(n)).padStart(2,'0')).join(':');
+function add(start, text) {
+  if (!text.trim()) return;
+  $('out').value += `[${clock(start)}] ${text.trim()}\n`;
+  $('out').scrollTop = $('out').scrollHeight;
+}
+const rms = (a, from=0, to=a.length) => {
+  let s = 0; for (let i=from;i<to;i++) s += a[i]*a[i];
+  return Math.sqrt(s/Math.max(1,to-from));
+};
+function lock(on) {
+  busy = on;
+  for (const id of ['load','file','mic','model','lang','clear']) $(id).disabled = on;
+  $('stop').disabled = !on;
+}
+
+$('load').onclick = async () => {
+  lock(true); $('stop').disabled = true; status('Loading model…');
+  try { await ask(null); status('Model ready. It now works offline.'); $('bar').value = 1; }
+  catch (e) { status('Error: ' + e.message); }
+  lock(false);
+};
+
+// Cut long audio at the quietest point so words are not split
+function cutPoint(a, start) {
+  const max = start + 28*RATE;
+  if (max >= a.length) return a.length;
+  let best = max, low = Infinity, w = RATE/5;
+  for (let i = max - 8*RATE; i + w <= max; i += w) {
+    const v = rms(a, i, i+w);
+    if (v < low) { low = v; best = i + w/2; }
+  }
+  return best;
+}
+
+$('file').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  lock(true); cancel = false; $('bar').value = 0;
+  let wake;
+  try {
+    wake = await navigator.wakeLock?.request('screen').catch(() => null);
+    status('Decoding file (large files take a while)…');
+    const ctx = new OfflineAudioContext(1, 1, RATE);
+    const buf = await ctx.decodeAudioData(await f.arrayBuffer());
+    let audio = buf.getChannelData(0);
+    if (buf.numberOfChannels > 1) {
+      const b = buf.getChannelData(1);
+      for (let i=0;i<audio.length;i++) audio[i] = (audio[i]+b[i])/2;
+    }
+    $('out').value += `--- ${f.name} ---\n`;
+    for (let start = 0; start < audio.length && !cancel;) {
+      const end = cutPoint(audio, start);
+      status(`Transcribing ${clock(start/RATE)} of ${clock(audio.length/RATE)}`);
+      const part = audio.slice(start, end);
+      if (rms(part) > 0.002) add(start/RATE, await ask(part));
+      start = end; $('bar').value = end/audio.length;
+    }
+    status(cancel ? 'Stopped. Partial transcript kept.' : 'Done.');
+  } catch (err) {
+    status('Error: ' + (err.message || 'this file could not be decoded. Try m4a, mp3 or wav.'));
+  }
+  wake?.release(); lock(false);
+};
+
+function resample(a, from) {
+  const r = from/RATE, out = new Float32Array(Math.floor(a.length/r));
+  for (let i=0;i<out.length;i++) {
+    const s = Math.floor(i*r), e = Math.min(a.length, Math.floor((i+1)*r));
+    let sum = 0; for (let j=s;j<e;j++) sum += a[j];
+    out[i] = sum/Math.max(1,e-s);
+  }
+  return out;
+}
+
+function flush() {
+  const l = live;
+  if (!l || !l.parts.length) return;
+  const all = new Float32Array(l.length);
+  let o = 0; for (const p of l.parts) { all.set(p,o); o += p.length; }
+  const start = l.start, spoke = l.spoke, rate = l.ctx.sampleRate;
+  l.start += l.length/rate;
+  l.parts = []; l.length = 0; l.spoke = false; l.quiet = 0;
+  if (!spoke) return;
+  const audio = resample(all, rate);
+  waiting++;
+  queue = queue.then(async () => {
+    try { add(start, await ask(audio)); }
+    catch (e) { status('Error: ' + e.message); }
+    waiting--;
+    if (!live && !waiting) { status('Done.'); lock(false); }
+  });
+}
+
+$('mic').onclick = async () => {
+  lock(true); cancel = false;
+  let stream, ctx;
+  try {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    stream = await navigator.mediaDevices.getUserMedia({audio:true});
+    status('Loading model…'); await ask(null);
+    await ctx.resume();
+    const src = ctx.createMediaStreamSource(stream);
+    const node = ctx.createScriptProcessor(4096, 1, 1);
+    const wake = await navigator.wakeLock?.request('screen').catch(() => null);
+    live = {wake, stream, ctx, node, src, parts:[], length:0, start:0, quiet:0, spoke:false};
+    node.onaudioprocess = e => {
+      if (!live) return;
+      const d = new Float32Array(e.inputBuffer.getChannelData(0));
+      live.parts.push(d); live.length += d.length;
+      const sec = d.length/ctx.sampleRate;
+      if (rms(d) > 0.01) { live.spoke = true; live.quiet = 0; } else live.quiet += sec;
+      const total = live.length/ctx.sampleRate;
+      if ((live.quiet > 0.8 && total > 3) || total > 25) flush();
+    };
+    src.connect(node); node.connect(ctx.destination);
+    status('Recording… text appears after each pause.');
+  } catch (e) {
+    stream?.getTracks().forEach(t => t.stop()); ctx?.close();
+    status('Error: ' + e.message); lock(false);
+  }
+};
+
+$('stop').onclick = () => {
+  $('stop').disabled = true; cancel = true;
+  if (!live) { status('Stopping after this part…'); return; }
+  flush();
+  live.node.disconnect(); live.src.disconnect();
+  live.stream.getTracks().forEach(t => t.stop()); live.ctx.close(); live.wake?.release();
+  live = null;
+  if (waiting) status('Finishing the last part…');
+  else { status('Done.'); lock(false); }
+};
+
+$('copy').onclick = () => navigator.clipboard.writeText($('out').value).then(() => status('Copied.'));
+$('save').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([$('out').value], {type:'text/plain'}));
+  a.download = 'transcript.txt'; a.click();
+};
+$('clear').onclick = () => { if (confirm('Clear transcript?')) $('out').value = ''; };
+window.onbeforeunload = () => busy ? true : undefined;
+</script>
+</body>
+</html>
